@@ -1,0 +1,170 @@
+# machopo: builds the ANGLE machopo links, for each platform
+# (`machopo/build.py`), and makes the GitHub Release of the pushed `machopo-v*`
+# tag of them. Run it by hand (workflow_dispatch) to try a build without
+# releasing: the files are then only kept as the run's artifacts.
+#
+# machopo names each file's SHA-256, so a release never changes once it is out:
+# the last job makes it whole, from every platform's build, or fails if the
+# tag has one. A build to replace it gets a new tag.
+
+name: machopo-release
+
+on:
+  push:
+    tags: ["machopo-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+          - os: macos-26
+            target: aarch64-apple-darwin
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+
+    steps:
+      # ANGLE's build reads some of its files whole, and its scripts run in
+      # shells that take no CRLF.
+      - name: Keep the line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      # With the history, but not what was in it: ANGLE's version is how many
+      # commits there are.
+      - name: Check the repository out
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Fetch what it is built from and with
+        shell: bash
+        run: |
+          python=$([ "$RUNNER_OS" = Windows ] && echo python || echo python3)
+          "$python" machopo/build.py --fetch
+
+      # Chromium asks for one by its number, which the runner may not have. The
+      # installer is Microsoft's; when Chromium moves to another, so does this.
+      - name: Install the Windows SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SDK: 10.0.28000.0
+          INSTALLER: https://download.microsoft.com/download/1212c40d-4d67-46b9-a835-3dd8e9bbfcc4/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe
+          SHA256: 4BA2DC07EFB5E4804B37C3CF115BDEC0D11AA2AFD178004DCF8501CCAF74C6D3
+        run: |
+          if (-not (Select-String -Path build/vs_toolchain.py -SimpleMatch "SDK_VERSION = '$env:SDK'")) {
+            throw "Chromium's Windows SDK isn't $env:SDK any more"
+          }
+          $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
+          if (-not (Test-Path "$kits\Include\$env:SDK\um\windows.h")) {
+            $setup = "$env:RUNNER_TEMP\winsdksetup.exe"
+            Invoke-WebRequest $env:INSTALLER -OutFile $setup
+            if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $env:SHA256) { throw "winsdksetup.exe isn't the one expected" }
+            $log = "$env:RUNNER_TEMP\winsdk.log"
+            $done = Start-Process $setup -Wait -PassThru -ArgumentList "/quiet /norestart /log $log /features OptionId.DesktopCPPx64"
+            if ($done.ExitCode) { Get-Content $log -Tail 60; throw "winsdksetup.exe failed ($($done.ExitCode))" }
+          }
+          Get-ChildItem "$kits\Include", "$kits\Lib" -Name
+
+      # For the drawing at the end: there is no GPU, so Mesa draws on the CPU.
+      - name: Install Mesa's Vulkan driver and libclang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1 libclang-18-dev
+          echo "LIBCLANG_PATH=/usr/lib/llvm-18/lib" >> "$GITHUB_ENV"
+
+      # Its Metal compiler comes apart from Xcode since 26.0.
+      - name: Choose Xcode (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      # The version `build.py` asks for; some runners come with it.
+      - name: Install bindgen
+        shell: bash
+        run: |
+          version=$(sed -n 's/^BINDGEN = "\(.*\)"$/\1/p' machopo/build.py)
+          test -n "$version"
+          if [ "$(bindgen --version 2>/dev/null)" != "bindgen $version" ]; then
+            cargo install bindgen-cli --version "$version" --locked --force
+          fi
+
+      - name: Build
+        shell: bash
+        run: |
+          python=$([ "$RUNNER_OS" = Windows ] && echo python || echo python3)
+          "$python" machopo/build.py
+
+      - name: Show what it was built with
+        shell: bash
+        run: |
+          cat machopo/out/*/BUILD.txt machopo/out/*/link.txt
+          ls -l machopo/out/*.tar.gz machopo/out/*/lib
+
+      - name: Keep what there is of a build that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: failed-${{ matrix.target }}
+          path: |
+            machopo/out/*.tar.gz
+            machopo/work/*.log
+            machopo/work/build/args.gn
+          if-no-files-found: ignore
+
+      - name: Keep the build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mangle-${{ matrix.target }}
+          path: machopo/out/*.tar.gz
+          if-no-files-found: error
+
+  # Run by hand, it does all but the last step.
+  release:
+    name: release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Get the builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: mangle-*
+          path: dist
+          merge-multiple: true
+
+      - name: Hash them
+        working-directory: dist
+        run: |
+          ls -l
+          test "$(ls *.tar.gz | wc -l)" = 3
+          sha256sum *.tar.gz | tee SHA256SUMS
+
+      - name: Make the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "ANGLE for machopo, built from $GITHUB_SHA: one static library for each platform, with Vulkan under it on Linux, Metal on macOS and Direct3D 11 on Windows. The source is this repository at this tag; each file's BUILD.txt says how it was built, and its LICENSES.txt what is in it."

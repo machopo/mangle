@@ -1,0 +1,15 @@
+# machopo: everything of ANGLE that machopo links, in one static library.
+# `build.py` names this file as the one GN starts from, so nothing of ANGLE's
+# own build files is changed, and no target that this one doesn't need is made.
+
+static_library("mangle") {
+  complete_static_lib = true
+  configs -= [ "//build/config/compiler:thin_archive" ]
+  deps = [
+    "//:libEGL_static",
+    "//:libGLESv2_static",
+
+    # The C++ library, which GN gives only to what is linked.
+    "//build/config:shared_library_deps",
+  ]
+}
